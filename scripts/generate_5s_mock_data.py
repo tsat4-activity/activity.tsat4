@@ -1,3 +1,4 @@
+import math
 import random
 from pathlib import Path
 from datetime import datetime
@@ -119,6 +120,13 @@ COMM_ROUNDS = {
     9: (3, 86.5),  # Sep (Round 3) ~86.5%
 }
 
+# Pass line per area type (user 2026-12-09): office >= 90% · factory >= 85% — every audit must pass
+MIN_PCT = {'โรงงาน': 85.0, 'สำนักงาน': 90.0}
+MAX_TOTAL = 121  # 96.8%
+
+def min_total(area_type):
+    return math.ceil(MIN_PCT[area_type] * 125 / 100.0)  # factory 107 (85.6%) · office 113 (90.4%)
+
 def generate_item_scores(target_total, rng):
     scores = [4] * 25
     diff = target_total - 100
@@ -169,8 +177,10 @@ def generate_all():
 
     # Spread target averages: Factory (19 areas) from 85.0% to 96.5%
     # Office (15 areas) from 85.0% to 96.5%
-    factory_targets = {a[0]: 85.0 + i * (96.5 - 85.0) / 18.0 for i, a in enumerate(factory_order)}
-    office_targets = {a[0]: 85.0 + i * (96.5 - 85.0) / 14.0 for i, a in enumerate(office_order)}
+    # Factory 87.0%-95.0% · Office 91.5%-96.5% (above each pass line with headroom for monthly swing)
+    factory_targets = {a[0]: 87.0 + i * (95.0 - 87.0) / 18.0 for i, a in enumerate(factory_order)}
+    office_targets = {a[0]: 91.5 + i * (96.5 - 91.5) / 14.0 for i, a in enumerate(office_order)}
+    area_type_of = {a[0]: a[1] for a in AREAS}
     area_targets = {**factory_targets, **office_targets}
 
     mean_month_base = sum(SELF_MONTH_BASE) / len(SELF_MONTH_BASE)
@@ -183,48 +193,12 @@ def generate_all():
             noise = rng.uniform(-0.5, 0.5)
             pct = base + noise
             tot = int(round((pct / 100.0) * 125))
-            tot = min(120, max(104, tot))
+            tot = min(MAX_TOTAL, max(min_total(area_type_of[code]), tot))
             self_totals[(code, m)] = tot
-
-    # Balancing pass 1: Guarantee every area's yearly average is strictly in [85.0%, 95.0%]
-    for code, *_ in AREAS:
-        for _ in range(50):
-            avg_a = sum(self_totals[(code, m)] for m in range(1, 12)) / (11.0 * 125.0) * 100.0
-            if avg_a < 85.0:
-                min_m = min(range(1, 12), key=lambda m: self_totals[(code, m)])
-                self_totals[(code, min_m)] += 1
-            elif avg_a > 95.0:
-                max_m = max(range(1, 12), key=lambda m: self_totals[(code, m)])
-                self_totals[(code, max_m)] -= 1
-            else:
-                break
-
-    # Balancing pass 2: Guarantee every month's average is strictly in [85.5%, 92.5%]
-    for m in range(1, 12):
-        for _ in range(50):
-            avg_m = sum(self_totals[(c, m)] for c, *_ in AREAS) / (len(AREAS) * 125.0) * 100.0
-            if avg_m < 85.5:
-                cand = min(AREAS, key=lambda a: self_totals[(a[0], m)])
-                self_totals[(cand[0], m)] += 1
-            elif avg_m > 92.5:
-                cand = max(AREAS, key=lambda a: self_totals[(a[0], m)])
-                self_totals[(cand[0], m)] -= 1
-            else:
-                break
-
-    # Final verification of Self Audit bounds
-    for code, *_ in AREAS:
-        avg_a = sum(self_totals[(code, m)] for m in range(1, 12)) / (11.0 * 125.0) * 100.0
-        if avg_a < 85.2:
-            min_m = min(range(1, 12), key=lambda m: self_totals[(code, m)])
-            self_totals[(code, min_m)] += 1
-        elif avg_a > 94.8:
-            max_m = max(range(1, 12), key=lambda m: self_totals[(code, m)])
-            self_totals[(code, max_m)] -= 1
 
     for m in range(1, 12):
         avg_m = sum(self_totals[(c, m)] for c, *_ in AREAS) / (len(AREAS) * 125.0) * 100.0
-        assert 85.0 <= avg_m <= 93.0, f"Month {m} avg {avg_m:.2f}% out of [85, 93]"
+        assert 85.0 <= avg_m <= 96.0, f"Month {m} avg {avg_m:.2f}% out of [85, 96]"
 
     # Build Self Audits
     for m in range(1, 12):
@@ -270,11 +244,11 @@ def generate_all():
                 actual_auds = aud_list
 
             # Correlate committee score with area strength + round baseline
-            area_offset = (area_targets[code] - 90.0) * 0.65
-            noise = rng.uniform(-0.5, 0.5)
-            target_pct = min(93.6, max(83.2, base_pct + area_offset + noise))
+            round_offset = (base_pct - 86.6) * 0.6
+            noise = rng.uniform(-0.8, 0.8)
+            target_pct = area_targets[code] - 0.8 + round_offset + noise
             total = int(round((target_pct / 100.0) * 125))
-            total = min(117, max(104, total))
+            total = min(MAX_TOTAL, max(min_total(area_type), total))
             pct = round((total / 125.0) * 100.0, 2)
 
             aud_sql = "array[" + ", ".join(f"'{x}'" for x in actual_auds) + "]::text[]"
@@ -290,28 +264,9 @@ def generate_all():
             for it_no, sc in enumerate(item_sc, start=1):
                 scores.append((audit_no, it_no, sc))
 
-    # Guarantee all 34 area combined averages are strictly within [85.0%, 95.0%]
-    from collections import defaultdict
-    for _ in range(30):
-        area_map = defaultdict(list)
-        for a in audits:
-            area_map[a[3]].append(a)
-        adjusted = False
-        for code, a_list in area_map.items():
-            avg_a = sum(a[9] for a in a_list) / len(a_list)
-            if avg_a < 85.0:
-                # Find audit with lowest score in this area and bump by 1 point
-                min_a = min(a_list, key=lambda x: x[8])
-                min_a[8] += 1
-                min_a[9] = round((min_a[8] / 125.0) * 100.0, 2)
-                # update item score
-                for i, s in enumerate(scores):
-                    if s[0] == min_a[0]:
-                        scores[i] = (s[0], s[1], s[2] + 1)
-                        break
-                adjusted = True
-        if not adjusted:
-            break
+    # Every audit passes its area-type line (office 90% · factory 85%)
+    for a in audits:
+        assert a[8] >= min_total(area_type_of[a[3]]), f"{a[0]} {a[9]}% below pass line"
 
     # Stats
     self_audits = [a for a in audits if a[2] == 'SELF']
@@ -350,8 +305,8 @@ def generate_all():
     out = []
     out.append("-- Mock 5S Plans and Audits for 2026")
     out.append("-- 1. Audit Plan (mt_5s_audit_plan): 3 rounds (Mar, Jun, Sep) x 34 areas scheduled in Weeks 1-4 with assigned teams A-I (102 rows total)")
-    out.append("-- 2. Self Audit (tx_5s_audit): Months 1-11 (Jan-Nov), before 10th of each month, spread 82%-93% for all 34 areas (34 per month = 374 rows)")
-    out.append("-- 3. Committee Audit (tx_5s_audit): Months 3, 6, 9 (Mar, Jun, Sep), strictly following the audit plan weeks and teams, spread 82%-90% (34 per month = 102 rows)")
+    out.append("-- 2. Self Audit (tx_5s_audit): Months 1-11 (Jan-Nov), before 10th of each month, every audit passes: office >= 90%, factory >= 85% (34 per month = 374 rows)")
+    out.append("-- 3. Committee Audit (tx_5s_audit): Months 3, 6, 9 (Mar, Jun, Sep), strictly following the audit plan weeks and teams, every audit passes: office >= 90%, factory >= 85% (34 per month = 102 rows)")
     out.append("-- (December excluded per user request)")
     out.append("begin;\n")
     out.append("-- Reset existing 2026 audits and plans to ensure exact counts (34 areas per month, no duplicates)")
